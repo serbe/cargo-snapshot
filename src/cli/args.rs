@@ -101,6 +101,8 @@ impl Args {
 mod tests {
     use std::{ffi::OsString, path::Path};
 
+    use clap::Parser;
+
     use super::{Args, LogLevel};
 
     #[test]
@@ -123,6 +125,13 @@ mod tests {
     }
 
     #[test]
+    fn returns_a_path_supplied_directly_to_output_path() {
+        let args = Args::parse_from(["cargo-snapshot", "--output", "chosen.md"]);
+
+        assert_eq!(args.output_path(), Path::new("chosen.md"));
+    }
+
+    #[test]
     fn parses_arguments_when_binary_is_invoked_directly() {
         let args = Args::parse_cargo_args(
             ["cargo-snapshot", "--output", "project.md"].map(OsString::from),
@@ -130,5 +139,14 @@ mod tests {
 
         assert_eq!(args.output.as_deref(), Some(Path::new("project.md")));
         assert!(!args.no_comments);
+    }
+
+    #[test]
+    fn exposes_each_log_level_as_a_filter_name() {
+        assert_eq!(LogLevel::Error.as_str(), "error");
+        assert_eq!(LogLevel::Warn.as_str(), "warn");
+        assert_eq!(LogLevel::Info.as_str(), "info");
+        assert_eq!(LogLevel::Debug.as_str(), "debug");
+        assert_eq!(LogLevel::Trace.as_str(), "trace");
     }
 }

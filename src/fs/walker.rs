@@ -93,9 +93,9 @@ fn path_name(path: &syn::Path) -> String {
 
 pub(crate) fn collect_used_rs_files(entry_point: &Path, cfg: &CfgSet) -> HashSet<PathBuf> {
     let mut visited = HashSet::new();
-    let mut stack = vec![entry_point.to_path_buf()];
+    let mut stack = vec![(entry_point.to_path_buf(), true)];
 
-    while let Some(file_path) = stack.pop() {
+    while let Some((file_path, is_crate_root)) = stack.pop() {
         let file_path = match file_path.canonicalize() {
             Ok(canonical_path) => canonical_path,
             Err(_) => file_path,
@@ -132,7 +132,7 @@ pub(crate) fn collect_used_rs_files(entry_point: &Path, cfg: &CfgSet) -> HashSet
         visited.insert(file_path.clone());
 
         // Resolve child modules relative to this module's directory.
-        let Some(base_dir) = module_dir_for(&file_path) else {
+        let Some(base_dir) = module_dir_for(&file_path, is_crate_root) else {
             continue;
         };
 
@@ -144,24 +144,25 @@ pub(crate) fn collect_used_rs_files(entry_point: &Path, cfg: &CfgSet) -> HashSet
     visited
 }
 
-fn module_dir_for(file_path: &Path) -> Option<PathBuf> {
-    let (parent, file_stem) = file_path.parent().zip(file_path.file_stem())?;
-    let file_stem = file_stem.to_string_lossy();
+fn module_dir_for(file_path: &Path, is_crate_root: bool) -> Option<PathBuf> {
+    let parent = file_path.parent()?;
+    if is_crate_root {
+        return Some(parent.to_path_buf());
+    }
 
-    Some(
-        if file_stem == "mod" || file_stem == "main" || file_stem == "lib" {
-            parent.to_path_buf()
-        } else {
-            parent.join(file_stem.as_ref())
-        },
-    )
+    let file_stem = file_path.file_stem()?.to_string_lossy();
+    Some(if file_stem == "mod" {
+        parent.to_path_buf()
+    } else {
+        parent.join(file_stem.as_ref())
+    })
 }
 
 fn collect_mods_from_item(
     item: &syn::Item,
     base_dir: &Path,
     cfg: &CfgSet,
-    stack: &mut Vec<PathBuf>,
+    stack: &mut Vec<(PathBuf, bool)>,
 ) {
     if let syn::Item::Mod(item_mod) = item {
         if !attributes_enabled(&item_mod.attrs, cfg) {
@@ -198,7 +199,7 @@ fn collect_mods_from_item(
             }
         };
 
-        stack.push(candidate);
+        stack.push((candidate, false));
     }
 }
 
@@ -333,6 +334,23 @@ mod tests {
     }
 
     #[test]
+    fn resolves_modules_from_custom_named_crate_root() {
+        let directory = test_directory();
+        let entry = directory.join("src/bin/tool.rs");
+        let sibling_module = directory.join("src/bin/sibling.rs");
+        fs::create_dir_all(entry.parent().expect("crate root parent"))
+            .expect("create crate root directory");
+        fs::write(&entry, "mod sibling;\n").expect("write custom crate root");
+        fs::write(&sibling_module, "pub fn available() {}\n").expect("write sibling module");
+
+        let files = collect_used_rs_files(&entry, &CfgSet::default());
+
+        assert!(files.contains(&entry.canonicalize().expect("canonicalize crate root")));
+        assert!(files.contains(&sibling_module.canonicalize().expect("canonicalize sibling")));
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
     fn skips_modules_with_inactive_feature_cfg() {
         let directory = test_directory();
         let entry = directory.join("main.rs");
@@ -388,8 +406,51 @@ mod tests {
     fn evaluates_composite_cfg_conditions() {
         let cfg = CfgSet::from_rustc_output("unix\ntarget_arch=\"x86_64\"", [], []);
         let condition: Meta = syn::parse_quote!(all(unix, not(target_os = "windows")));
+        let any_condition: Meta = syn::parse_quote!(any(windows, unix));
+        let false_condition: Meta = syn::parse_quote!(any(windows, target_os = "macos"));
 
         assert!(cfg.is_enabled(&condition));
+        assert!(cfg.is_enabled(&any_condition));
+        assert!(!cfg.is_enabled(&false_condition));
+    }
+
+    #[test]
+    fn evaluates_boolean_integer_and_rejects_unsupported_cfg_values() {
+        let cfg = CfgSet::from_rustc_output("enabled=true\ncount=3", [], []);
+        let boolean: Meta = syn::parse_quote!(enabled = true);
+        let integer: Meta = syn::parse_quote!(count = 3);
+        let unsupported: Meta = syn::parse_quote!(enabled = false);
+        let non_literal: Meta = syn::parse_quote!(enabled = SOME_VALUE);
+        let unknown_list: Meta = syn::parse_quote!(custom(unix));
+
+        assert!(cfg.is_enabled(&boolean));
+        assert!(cfg.is_enabled(&integer));
+        assert!(!cfg.is_enabled(&unsupported));
+        assert!(!cfg.is_enabled(&non_literal));
+        assert!(!cfg.is_enabled(&unknown_list));
+    }
+
+    #[test]
+    fn resolves_inline_module_children_and_mod_rs_fallback() {
+        let directory = test_directory();
+        let entry = directory.join("main.rs");
+        let nested_module = directory.join("outer").join("inner").join("mod.rs");
+        fs::create_dir_all(nested_module.parent().expect("nested module parent"))
+            .expect("create nested module directory");
+        fs::write(&entry, "mod outer { mod inner; }\n").expect("write inline module root");
+        fs::write(&nested_module, "pub fn available() {}\n").expect("write nested module");
+
+        let files = collect_used_rs_files(&entry, &CfgSet::default());
+
+        assert!(files.contains(&entry.canonicalize().expect("canonicalize entry")));
+        assert!(
+            files.contains(
+                &nested_module
+                    .canonicalize()
+                    .expect("canonicalize nested module")
+            )
+        );
+        fs::remove_dir_all(directory).expect("remove test directory");
     }
 
     #[test]

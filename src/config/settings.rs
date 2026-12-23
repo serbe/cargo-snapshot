@@ -18,3 +18,41 @@ impl Config {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use clap::Parser;
+
+    use super::Config;
+    use crate::cli::args::Args;
+
+    #[test]
+    fn copies_snapshot_options_from_cli_arguments() {
+        let args = Args::parse_from([
+            "cargo-snapshot",
+            "--output",
+            "custom.md",
+            "--readme",
+            "--no-comments",
+        ]);
+
+        let config = Config::new(&args);
+
+        assert_eq!(config.output_path, Path::new("custom.md"));
+        assert!(config.readme);
+        assert!(config.no_comments);
+    }
+
+    #[test]
+    fn uses_default_output_and_disabled_options() {
+        let args = Args::parse_from(["cargo-snapshot"]);
+
+        let config = Config::new(&args);
+
+        assert_eq!(config.output_path, Path::new("snapshot.md"));
+        assert!(!config.readme);
+        assert!(!config.no_comments);
+    }
+}

@@ -290,8 +290,7 @@ fn active_root_features(metadata: &Metadata) -> Vec<String> {
         .nodes
         .iter()
         .find(|node| node.id == package.id)
-        .map(|node| node.features.iter().map(ToString::to_string).collect())
-        .unwrap_or_default()
+        .map_or_default(|node| node.features.iter().map(ToString::to_string).collect())
 }
 
 fn active_root_build_script_cfgs(
@@ -592,18 +591,103 @@ fn markdown_fence(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashSet,
         fs,
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use super::{ensure_output_is_not_source, run_build_script_cfgs, strip_rust_comments};
-    use crate::{cli::args::Args, fs::walker::collect_used_rs_files};
     use cargo_metadata::{MetadataCommand, PackageId};
     use clap::Parser;
-    use std::collections::HashSet;
+
+    use super::{
+        Snapshot, ensure_output_is_not_source, run_build_script_cfgs, strip_rust_comments,
+    };
+    use crate::{
+        cli::args::Args,
+        config::settings::Config,
+        fs::walker::{CfgSet, collect_used_rs_files},
+    };
 
     static NEXT_TEST_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    fn snapshot_fixture() -> (PathBuf, Snapshot) {
+        let directory = std::env::temp_dir().join(format!(
+            "cargo-snapshot-output-fixture-{}-{}",
+            std::process::id(),
+            NEXT_TEST_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(directory.join("src")).expect("create fixture source directory");
+        fs::write(
+            directory.join("Cargo.toml"),
+            "[package]\nname = \"snapshot-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write fixture manifest");
+        fs::write(
+            directory.join("README.md"),
+            "Fixture README\n```text\ncontent\n````\n",
+        )
+        .expect("write fixture README");
+        fs::write(
+            directory.join("src/main.rs"),
+            "// remove me\nfn main() { let text = \"// keep me\"; }",
+        )
+        .expect("write fixture entry point");
+
+        let metadata = MetadataCommand::new()
+            .manifest_path(directory.join("Cargo.toml"))
+            .exec()
+            .expect("read fixture metadata");
+        let snapshot = Snapshot {
+            config: Config {
+                output_path: directory.join("snapshot.md"),
+                readme: true,
+                no_comments: true,
+            },
+            metadata,
+            cfg: CfgSet::default(),
+        };
+        (directory, snapshot)
+    }
+
+    #[test]
+    fn writes_readme_tree_and_comment_stripped_sources() {
+        let (directory, snapshot) = snapshot_fixture();
+        let output = directory.join("snapshot.md");
+
+        snapshot
+            .write_sources_md(&output)
+            .expect("write fixture snapshot");
+
+        let content = fs::read_to_string(&output).expect("read generated snapshot");
+        assert!(content.contains("## README: `") && content.contains("/README.md`"));
+        assert!(content.contains("`````markdown\nFixture README\n```text"));
+        assert!(content.contains("## Project tree"));
+        assert!(content.contains("src/"));
+        assert!(content.contains("/src/main.rs`"));
+        assert!(!content.contains("remove me"));
+        assert!(content.contains("// keep me"));
+        assert!(!content.contains("snapshot.md"));
+        fs::remove_dir_all(directory).expect("remove fixture directory");
+    }
+
+    #[test]
+    fn writes_sources_with_comments_when_comment_removal_is_disabled() {
+        let (directory, mut snapshot) = snapshot_fixture();
+        snapshot.config.readme = false;
+        snapshot.config.no_comments = false;
+        let output = directory.join("snapshot.md");
+
+        snapshot
+            .write_sources_md(&output)
+            .expect("write fixture snapshot");
+
+        let content = fs::read_to_string(&output).expect("read generated snapshot");
+        assert!(!content.contains("## README:"));
+        assert!(content.contains("// remove me"));
+        assert!(content.contains("// keep me"));
+        fs::remove_dir_all(directory).expect("remove fixture directory");
+    }
 
     #[test]
     fn includes_custom_cfg_emitted_by_root_build_script() {
@@ -649,7 +733,7 @@ mod tests {
             None,
         )
         .expect("collect custom build-script cfg");
-        let cfg = super::CfgSet::from_rustc_output("", [], cfgs);
+        let cfg = CfgSet::from_rustc_output("", [], cfgs);
         let files = collect_used_rs_files(&directory.join("src/main.rs"), &cfg);
 
         assert!(
